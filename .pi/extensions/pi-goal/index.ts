@@ -14,6 +14,7 @@ import {
 	normalizeTokenBudget,
 } from "./goal-state";
 import { tokenDeltaFromUsage, type UsageSnapshot } from "./usage";
+import { continuationDelayMs, readPacingOptions, shouldStopForIdle } from "./continuation-pacing";
 
 const CUSTOM_TYPE = "pi-goal";
 const EVENT_TYPE = "pi-goal-event";
@@ -23,6 +24,10 @@ let statusBarEnabled = true;
 let activeTurnStartedAt: number | null = null;
 let activeGoalThisTurnId: string | null = null;
 let continuationQueued = false;
+let continuationTimer: ReturnType<typeof setTimeout> | null = null;
+/** Consecutive turns that ended without using a tool: the signal that a goal is spinning rather than working. */
+let idleStreak = 0;
+let turnUsedTool = false;
 
 // The `content` field is what the LLM sees in the conversation history.
 // Every goal event MUST carry actionable text — never a cryptic marker.
@@ -103,6 +108,10 @@ function persist(pi: ExtensionAPI, ctx: ExtensionContext, next: GoalState | null
 	goal = next;
 	if (next?.status !== "active") {
 		continuationQueued = false;
+		if (continuationTimer) {
+			clearTimeout(continuationTimer);
+			continuationTimer = null;
+		}
 	}
 	pi.appendEntry(CUSTOM_TYPE, { goal: next, statusBarEnabled });
 	updateStatusBar(ctx);
@@ -166,14 +175,36 @@ The system has marked the goal as budget_limited, so do not start new substantiv
 Do not call update_goal unless the goal is actually complete.`;
 }
 
-function queueContinuation(pi: ExtensionAPI, state: GoalState) {
+/**
+ * Paced continuation. `idleStreak` counts consecutive turns that used no tool; a turn that used one resets it, so a goal
+ * doing real work continues at the floor delay while a goal that keeps finding nothing backs off and then stops.
+ * `PI_GOAL_MIN_INTERVAL_MS=0` restores the old microtask behaviour.
+ */
+function queueContinuation(pi: ExtensionAPI, state: GoalState, ctx?: ExtensionContext) {
 	if (continuationQueued || state.status !== "active") return;
+	const options = readPacingOptions();
+	const delay = continuationDelayMs(idleStreak, options);
 	continuationQueued = true;
-	queueMicrotask(() => {
-		continuationQueued = false;
-		if (!goal || goal.id !== state.id || goal.status !== "active") return;
-		emitGoalEvent(pi, "continuation", goal, { triggerTurn: true, deliverAs: "followUp" });
-	});
+	if (delay <= 0) {
+		queueMicrotask(() => runContinuation(pi, state, options));
+		return;
+	}
+	continuationTimer = setTimeout(() => runContinuation(pi, state, options), delay);
+	const timer = continuationTimer as unknown as { unref?: () => void };
+	timer.unref?.();
+}
+
+function runContinuation(pi: ExtensionAPI, state: GoalState, options: ReturnType<typeof readPacingOptions>) {
+	continuationTimer = null;
+	continuationQueued = false;
+	if (!goal || goal.id !== state.id || goal.status !== "active") return;
+	if (shouldStopForIdle(idleStreak, options)) {
+		idleStreak = 0;
+		// Stop asking the model the same question. The human gets the reason and can resume.
+		emitGoalEvent(pi, "paused", { ...goal, status: "paused" }, { triggerTurn: true, deliverAs: "followUp" });
+		return;
+	}
+	emitGoalEvent(pi, "continuation", goal, { triggerTurn: true, deliverAs: "followUp" });
 }
 
 export default function piGoal(pi: ExtensionAPI) {
@@ -411,6 +442,10 @@ export default function piGoal(pi: ExtensionAPI) {
 		activeGoalThisTurnId = goal?.status === "active" ? goal.id : null;
 	});
 
+	pi.on("tool_execution_start", () => {
+		turnUsedTool = true;
+	});
+
 	pi.on("turn_end", (event, ctx) => {
 		if (!goal || activeGoalThisTurnId !== goal.id) {
 			activeTurnStartedAt = null;
@@ -421,6 +456,10 @@ export default function piGoal(pi: ExtensionAPI) {
 		activeTurnStartedAt = null;
 		activeGoalThisTurnId = null;
 		const tokenDelta = tokenDeltaFromUsage((event.message as { usage?: UsageSnapshot } | undefined)?.usage);
+		// A turn that touched something is work; a turn that only talked is momentum, so only it counts toward the streak.
+		if (turnUsedTool) idleStreak = 0;
+		else idleStreak += 1;
+		turnUsedTool = false;
 		const next = accountGoalTurn(goal, tokenDelta, elapsed);
 		persist(pi, ctx, next);
 		if (next.status === "budget_limited") {
@@ -430,6 +469,6 @@ export default function piGoal(pi: ExtensionAPI) {
 
 	pi.on("agent_end", (_event, ctx) => {
 		if (!goal || goal.status !== "active" || ctx.hasPendingMessages()) return;
-		queueContinuation(pi, goal);
+		queueContinuation(pi, goal, ctx);
 	});
 }
